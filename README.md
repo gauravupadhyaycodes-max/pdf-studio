@@ -28,6 +28,10 @@ To open a file directly: `python main.py file.pdf`
 ## Build the desktop app (Windows)
 
 ```
+(.venv) D:\pdf_studio>python -m venv .venv       
+(.venv) D:\pdf_studio>.venv\Scripts\activate     
+(.venv) D:\pdf_studio>pip install pymupdf PySide6
+(.venv) D:\pdf_studio>pip install pyside6 pymupdf pyinstaller
 pip install pyinstaller
 python -m PyInstaller --noconfirm --windowed --name PDFStudio main.py
 ```

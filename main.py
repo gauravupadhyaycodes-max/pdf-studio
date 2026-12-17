@@ -1,16 +1,81 @@
 import sys
 import os
+import time
 import fitz  # PyMuPDF
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QSize, Signal
 from PySide6.QtGui import (QImage, QPixmap, QAction, QKeySequence, QPainter, QColor,
-                           QIcon, QPen, QPolygonF, QActionGroup)
+                           QIcon, QPen, QPolygonF, QActionGroup, QCursor, QPainterPath)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QScrollArea, QWidget, QVBoxLayout, QFileDialog,
     QDockWidget, QListWidget, QListWidgetItem, QLineEdit, QSpinBox, QLabel,
-    QInputDialog, QMessageBox, QColorDialog,
+    QInputDialog, QMessageBox, QColorDialog, QDialog, QTextBrowser, QToolBar, QToolTip,
 )
 
 RECT_TOOLS = ("highlight", "underline", "strike", "rect", "text")
+
+
+SHAPE_TOOLS = ("line", "arrow", "ellipse")
+
+HELP_ROWS = [
+    ("Drawing and marking", None, None),
+    ("Hand", "H", "Drag the page to scroll."),
+    ("Highlight / Underline / Strikeout", "I / U / S", "Drag across words in the PDF. Needs selectable text, not a scan."),
+    ("Draw", "D", "Hold the mouse button and write freehand."),
+    ("Fading pen", "F", "Draw to circle something. It vanishes after 3 seconds and is never saved."),
+    ("Line / Arrow / Circle", "G / A / O", "Drag from the start point to the end point. Arrows point at the end."),
+    ("Box", "B", "Drag to draw a rectangle."),
+    ("Text", "T", "Drag a box, then type."),
+    ("Note", "N", "Click to add a note. Hover over its icon to read it. With Note selected, click the icon to read or edit it."),
+    ("Eraser", "E", "Click a saved mark to delete it."),
+    ("Color / Thickness", "Color button, [ ]", "Each tool remembers its color. [ is thinner, ] is thicker."),
+    ("Undo", "Ctrl+Z", "Removes the last mark."),
+    ("Directing attention", None, None),
+    ("Laser pointer", "L", "Move the mouse to point. Nothing is saved."),
+    ("Spotlight", "Q", "Darkens the screen except around the mouse. Press Q again to stop."),
+    ("Screen curtain", "C", "Hides the page. Press . to reveal more, , to reveal less, C to remove."),
+    ("Pages and recording", None, None),
+    ("Whiteboard", "W", "Adds a blank page after the current one."),
+    ("Delete whiteboard", "Ctrl+Delete", "Deletes the current page, only if you added it with W. Cannot be undone."),
+    ("Presentation mode", "F11 / Esc", "Full screen with menus hidden."),
+    ("Floating tools", "P", "Shows or hides a small tool strip on screen. It appears in your recording."),
+    ("Start clock", "R", "Press when you start recording."),
+    ("New topic / Mistake", "M / X", "Writes the time and page to a _markers.txt file beside the PDF."),
+    ("Save", "Ctrl+S", "Saves to a copy ending in _annotated.pdf. The original is not changed."),
+]
+
+
+class Overlay(QWidget):
+    """Spotlight and curtain drawn over the page; mouse clicks pass through."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.spot = False
+        self.curtain = False
+        self.reveal = 0.2
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update)
+        self.hide()
+
+    def refresh(self):
+        self.setGeometry(self.parentWidget().rect())
+        on = self.spot or self.curtain
+        self.setVisible(on)
+        self.raise_()
+        self.timer.start(30) if on else self.timer.stop()
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self.spot:
+            path = QPainterPath()
+            path.addRect(QRectF(self.rect()))
+            path.addEllipse(QPointF(self.mapFromGlobal(QCursor.pos())), 130, 130)
+            p.fillPath(path, QColor(0, 0, 0, 190))
+        if self.curtain:
+            y = int(self.height() * self.reveal)
+            p.fillRect(0, y, self.width(), self.height() - y, QColor(35, 45, 60))
 
 
 def pix_to_qpixmap(pix, dpr=1.0):
@@ -34,11 +99,18 @@ class PageWidget(QWidget):
         self.drag_cur = None
         self.ink = []
         self.pan_origin = None
+        self.laser = None
+        self.fading = []
+        self.setMouseTracking(True)
         self.apply_zoom(1.0)
         self.update_cursor()
 
     def update_cursor(self):
-        if self.viewer.tool == "hand":
+        self.laser = None
+        self.update()
+        if self.viewer.tool == "laser":
+            self.setCursor(Qt.BlankCursor)
+        elif self.viewer.tool == "hand":
             self.setCursor(Qt.OpenHandCursor)
         else:
             self.setCursor(Qt.CrossCursor)
@@ -75,16 +147,29 @@ class PageWidget(QWidget):
         elif tool in ("note", "erase"):
             z = self.zoom
             self.viewer.annotRequested.emit(tool, self.index, (pos.x() / z, pos.y() / z))
-        elif tool in RECT_TOOLS:
+        elif tool in RECT_TOOLS + SHAPE_TOOLS:
             self.drag_start = pos
             self.drag_cur = pos
-        elif tool == "ink":
+        elif tool in ("ink", "fade"):
             self.ink = [pos]
 
     def mouseMoveEvent(self, e):
         tool = self.viewer.tool
         pos = e.position()
-        if tool == "hand" and self.pan_origin:
+        # show a sticky note's text while the mouse is over its icon
+        if not e.buttons() and self.viewer.doc:
+            page = self.viewer.doc[self.index]
+            pt = fitz.Point(pos.x() / self.zoom, pos.y() / self.zoom)
+            text = "\n\n".join(a.info["content"] for a in page.annots() or []
+                               if a.type[0] == fitz.PDF_ANNOT_TEXT and a.rect.contains(pt))
+            if text:
+                QToolTip.showText(e.globalPosition().toPoint(), text, self)
+            else:
+                QToolTip.hideText()
+        if tool == "laser":
+            self.laser = pos
+            self.update()
+        elif tool == "hand" and self.pan_origin:
             gp, hx, vy = self.pan_origin
             d = e.globalPosition().toPoint() - gp
             self.viewer.horizontalScrollBar().setValue(hx - d.x())
@@ -92,7 +177,7 @@ class PageWidget(QWidget):
         elif self.drag_start is not None:
             self.drag_cur = pos
             self.update()
-        elif tool == "ink" and self.ink:
+        elif tool in ("ink", "fade") and self.ink:
             self.ink.append(pos)
             self.update()
 
@@ -102,6 +187,12 @@ class PageWidget(QWidget):
         if tool == "hand":
             self.pan_origin = None
             self.update_cursor()
+        elif self.drag_start is not None and tool in SHAPE_TOOLS:
+            a, b = self.drag_start, self.drag_cur
+            self.drag_start = self.drag_cur = None
+            self.update()
+            if (b - a).manhattanLength() > 5:
+                self.viewer.annotRequested.emit(tool, self.index, (a.x() / z, a.y() / z, b.x() / z, b.y() / z))
         elif self.drag_start is not None and tool in RECT_TOOLS:
             r = QRectF(self.drag_start, self.drag_cur).normalized()
             self.drag_start = self.drag_cur = None
@@ -115,6 +206,23 @@ class PageWidget(QWidget):
             self.update()
             if len(pts) > 1:
                 self.viewer.annotRequested.emit("ink", self.index, pts)
+        elif tool == "fade" and self.ink:
+            self.fading.append([QPointF(p.x() / z, p.y() / z) for p in self.ink])
+            self.ink = []
+            self.update()
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.drop_fade)
+            timer.start(3000)
+
+    def drop_fade(self):
+        if self.fading:
+            self.fading.pop(0)
+            self.update()
+
+    def leaveEvent(self, e):
+        self.laser = None
+        self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -134,11 +242,28 @@ class PageWidget(QWidget):
             fill.setAlpha(70)
             p.setBrush(fill)
             p.setPen(QPen(c, 1))
-            p.drawRect(r)
+            tool = self.viewer.tool
+            if tool in ("line", "arrow"):
+                p.setPen(QPen(c, self.viewer.pen_width * z))
+                p.drawLine(self.drag_start, self.drag_cur)
+            elif tool == "ellipse":
+                p.drawEllipse(r)
+            else:
+                p.drawRect(r)
         if len(self.ink) > 1:
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(c, 2 * z, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setPen(QPen(c, self.viewer.pen_width * z, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.drawPolyline(QPolygonF(self.ink))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(self.viewer.fade_color, self.viewer.pen_width * z, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for stroke in self.fading:
+            p.drawPolyline(QPolygonF([q * z for q in stroke]))
+        if self.laser is not None:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 0, 0, 80))
+            p.drawEllipse(self.laser, 14, 14)
+            p.setBrush(QColor(255, 0, 0, 230))
+            p.drawEllipse(self.laser, 6, 6)
 
 
 class Viewer(QScrollArea):
@@ -153,6 +278,8 @@ class Viewer(QScrollArea):
         self.zoom = 1.0
         self.tool = "hand"
         self.color = QColor(255, 220, 0)
+        self.pen_width = 2
+        self.fade_color = QColor(255, 80, 0)
         self.setWidgetResizable(True)
         self.container = QWidget()
         self.container.setObjectName("c")
@@ -272,6 +399,13 @@ class MainWindow(QMainWindow):
         self.resize(1300, 900)
         self.doc = None
         self.path = None
+        self.saved_copy = None
+        self.clock = None
+        self.colors = {k: QColor(*v) for k, v in {
+            "highlight": (255, 220, 0), "underline": (0, 150, 0), "strike": (220, 0, 0),
+            "ink": (220, 0, 0), "rect": (220, 0, 0), "text": (0, 0, 0),
+            "note": (255, 220, 0), "fade": (255, 80, 0), "line": (0, 70, 200),
+            "arrow": (220, 0, 0), "ellipse": (220, 0, 0)}.items()}
         self.dirty = False
         self.undo_stack = []
         self.hits = []
@@ -290,6 +424,7 @@ class MainWindow(QMainWindow):
         dock.setWidget(self.thumbs)
         dock.setMinimumWidth(170)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+        self.dock = dock
         self.thumb_timer = QTimer(self)
         self.thumb_timer.timeout.connect(self.next_thumb)
         self.thumb_i = 0
@@ -311,6 +446,7 @@ class MainWindow(QMainWindow):
                 a.setShortcut(QKeySequence(shortcut))
             a.triggered.connect(fn)
             bar.addAction(a)
+            self.addAction(a)
             return a
 
         act(tb, "Open", "Ctrl+O", self.open_dialog)
@@ -356,7 +492,9 @@ class MainWindow(QMainWindow):
         group.setExclusive(True)
         tools = [("✋ Hand", "hand"), ("Highlight", "highlight"), ("Underline", "underline"),
                  ("Strikeout", "strike"), ("Note", "note"), ("Draw", "ink"),
-                 ("Box", "rect"), ("Text", "text"), ("Eraser", "erase")]
+                 ("Box", "rect"), ("Text", "text"), ("Eraser", "erase"),
+                 ("Laser", "laser"), ("Fading pen", "fade"),
+                 ("Line", "line"), ("Arrow", "arrow"), ("Circle", "ellipse")]
         for label, key in tools:
             a = QAction(label, self)
             a.setCheckable(True)
@@ -364,29 +502,181 @@ class MainWindow(QMainWindow):
             a.triggered.connect(lambda checked, k=key: self.set_tool(k))
             group.addAction(a)
             tb2.addAction(a)
+            self.addAction(a)
+            a.setShortcut({"hand": "H", "highlight": "I", "underline": "U", "strike": "S",
+                           "note": "N", "ink": "D", "rect": "B", "text": "T", "erase": "E",
+                           "laser": "L", "fade": "F", "line": "G", "arrow": "A", "ellipse": "O"}[key])
         tb2.addSeparator()
         act(tb2, "Color…", None, self.pick_color)
         act(tb2, "Undo", "Ctrl+Z", self.undo)
 
+        self.tb, self.tb2 = tb, tb2
+        self.addToolBarBreak()
+        self.tb3 = self.addToolBar("Teaching")
+        act(self.tb3, "Present (F11)", "F11", self.toggle_present)
+        act(self.tb3, "Whiteboard (W)", "W", self.add_whiteboard)
+        act(self.tb3, "Start clock (R)", "R", self.start_clock)
+        act(self.tb3, "New topic (M)", "M", lambda: self.add_marker("NEW TOPIC"))
+        act(self.tb3, "Mistake (X)", "X", lambda: self.add_marker("MISTAKE, cut this"))
+        act(self.tb3, "Thinner ([)", "[", lambda: self.change_width(-1))
+        act(self.tb3, "Thicker (])", "]", lambda: self.change_width(1))
+        act(self.tb3, "Delete board", "Ctrl+Del", self.delete_whiteboard)
+        act(self.tb3, "Spotlight (Q)", "Q", lambda: self.toggle_overlay("spot"))
+        act(self.tb3, "Curtain (C)", "C", lambda: self.toggle_overlay("curtain"))
+        act(self.tb3, "Floating tools (P)", "P", lambda: self.palette_bar.setVisible(not self.palette_bar.isVisible()))
+        act(self.tb3, "Help (F1)", "F1", self.show_help)
+        self.overlay = Overlay(self.viewer)
+        for key, step in ((".", 0.05), (",", -0.05)):
+            a = QAction(self)
+            a.setShortcut(QKeySequence(key))
+            a.triggered.connect(lambda _=False, d=step: self.move_curtain(d))
+            self.addAction(a)
+        self.palette_bar = QToolBar(self.viewer)
+        self.palette_bar.setOrientation(Qt.Vertical)
+        self.palette_bar.setAutoFillBackground(True)
+        wanted = ["✋ Hand", "Draw", "Fading pen", "Highlight", "Line", "Arrow", "Circle", "Eraser",
+                  "Laser", "Undo", "Whiteboard (W)", "Spotlight (Q)"]
+        by_text = {a.text(): a for a in self.actions()}
+        for name in wanted:
+            self.palette_bar.addAction(by_text[name])
+        self.palette_bar.move(10, 10)
+        self.palette_bar.adjustSize()
+        self.palette_bar.hide()
+        esc = QAction(self)
+        esc.setShortcut(QKeySequence("Esc"))
+        esc.triggered.connect(lambda: self.isFullScreen() and self.toggle_present())
+        self.addAction(esc)
+
+    # ---------- teaching ----------
+    def toggle_present(self):
+        entering = not self.isFullScreen()
+        if entering:
+            self.was_maximized = self.isMaximized()
+            self.old_zoom = self.viewer.zoom
+        for w in (self.tb, self.tb2, self.tb3, self.dock, self.statusBar()):
+            w.setVisible(not entering)
+        if entering:
+            self.showFullScreen()
+            QTimer.singleShot(200, self.viewer.fit_width)
+        else:
+            self.showMaximized() if self.was_maximized else self.showNormal()
+            QTimer.singleShot(200, lambda: self.viewer.set_zoom(self.old_zoom))
+
+    def add_whiteboard(self):
+        if not self.doc:
+            return
+        cur = self.viewer.current_page()
+        size = self.doc[cur].rect
+        new = cur + 1
+        self.doc.new_page(pno=new if new < len(self.doc) else -1, width=size.width, height=size.height)
+        self.doc.xref_set_key(self.doc[new].xref, "TeachBoard", "true")
+        self.reload_pages(new)
+
+    def delete_whiteboard(self):
+        if not self.doc:
+            return
+        cur = self.viewer.current_page()
+        if self.doc.xref_get_key(self.doc[cur].xref, "TeachBoard")[1] != "true" or len(self.doc) == 1:
+            QMessageBox.information(self, "Delete board", "Only whiteboard pages you added can be deleted. "
+                                    "Scroll so that one is at the top of the screen.")
+            return
+        r = QMessageBox.question(self, "Delete board", f"Delete whiteboard page {cur + 1} and everything on it?")
+        if r == QMessageBox.Yes:
+            self.doc.delete_page(cur)
+            self.reload_pages(max(0, cur - 1))
+
+    def reload_pages(self, goto):
+        # page numbers have shifted, so old undo and search positions are invalid
+        self.undo_stack = []
+        self.hits, self.hit_pos, self.last_query = [], -1, ""
+        self.match_label.setText("  ")
+        self.viewer.load(self.doc)
+        self.page_spin.setMaximum(len(self.doc))
+        self.page_total.setText(f" / {len(self.doc)} ")
+        self.start_thumbs()
+        self.dirty = True
+        self.update_title()
+        QTimer.singleShot(200, lambda: self.viewer.goto_page(goto))
+
+    def toggle_overlay(self, name):
+        setattr(self.overlay, name, not getattr(self.overlay, name))
+        if name == "curtain":
+            self.overlay.reveal = 0.2
+        self.overlay.refresh()
+        self.palette_bar.raise_()
+
+    def move_curtain(self, step):
+        self.overlay.reveal = max(0.0, min(1.0, self.overlay.reveal + step))
+        self.overlay.update()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "overlay"):
+            QTimer.singleShot(100, self.overlay.refresh)
+
+    def show_help(self):
+        rows = "".join(
+            f"<tr><td colspan=3><h3>{n}</h3></td></tr>" if k is None else
+            f"<tr><td><b>{n}</b></td><td>{k}</td><td>{d}</td></tr>" for n, k, d in HELP_ROWS)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Help")
+        dlg.resize(760, 620)
+        view = QTextBrowser()
+        view.setHtml("<h2>How to record a lesson</h2><p>Open your PDF (Ctrl+O), start recording in OBS, "
+                     "press R, then F11. Press M at each new topic and X after a mistake. "
+                     "Press Esc and Save when you finish.</p><table cellpadding=5>" + rows + "</table>")
+        QVBoxLayout(dlg).addWidget(view)
+        dlg.show()
+
+    def marker_file(self):
+        base = os.path.splitext(self.path)[0].removesuffix("_annotated")
+        return base + "_markers.txt"
+
+    def write_marker(self, line):
+        try:
+            with open(self.marker_file(), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            self.statusBar().showMessage(line)
+        except OSError as e:
+            self.statusBar().showMessage(f"Could not write marker: {e}")
+
+    def start_clock(self):
+        if self.doc:
+            self.clock = time.monotonic()
+            self.write_marker("--- recording started " + time.strftime("%d %b %Y %H:%M"))
+
+    def add_marker(self, label):
+        if not self.doc or self.clock is None:
+            self.statusBar().showMessage("Open a PDF and press R to start the clock first")
+            return
+        m, s = divmod(int(time.monotonic() - self.clock), 60)
+        self.write_marker(f"{m:02d}:{s:02d}  page {self.viewer.current_page() + 1}  {label}")
+
+    def change_width(self, step):
+        self.viewer.pen_width = max(1, min(12, self.viewer.pen_width + step))
+        self.statusBar().showMessage(f"Pen width {self.viewer.pen_width}")
+
     def set_tool(self, key):
         self.viewer.set_tool(key)
-        defaults = {"highlight": QColor(255, 220, 0), "underline": QColor(0, 150, 0),
-                    "strike": QColor(220, 0, 0), "ink": QColor(220, 0, 0),
-                    "rect": QColor(220, 0, 0), "text": QColor(0, 0, 0),
-                    "note": QColor(255, 220, 0)}
-        if key in defaults:
-            self.viewer.color = defaults[key]
+        if key in self.colors:
+            self.viewer.color = self.colors[key]
         names = {"hand": "Hand: drag to scroll", "highlight": "Highlight: drag over text",
                  "underline": "Underline: drag over text", "strike": "Strikeout: drag over text",
                  "note": "Note: click where you want a sticky note",
                  "ink": "Draw: hold mouse and draw", "rect": "Box: drag a rectangle",
-                 "text": "Text: drag a box, then type", "erase": "Eraser: click an annotation to delete it"}
+                 "text": "Text: drag a box, then type", "erase": "Eraser: click an annotation to delete it",
+                 "laser": "Laser: move the mouse to point", "fade": "Fading pen: strokes vanish after 3 seconds",
+                 "line": "Line: drag", "arrow": "Arrow: drag towards the target", "ellipse": "Circle: drag"}
         self.statusBar().showMessage(names.get(key, ""))
 
     def pick_color(self):
         c = QColorDialog.getColor(self.viewer.color, self, "Pick color")
         if c.isValid():
             self.viewer.color = c
+            if self.viewer.tool in self.colors:
+                self.colors[self.viewer.tool] = c
+            if self.viewer.tool == "fade":
+                self.viewer.fade_color = c
 
     def rgb(self):
         c = self.viewer.color
@@ -437,6 +727,10 @@ class MainWindow(QMainWindow):
     def save(self):
         if not self.doc:
             return
+        # never write into the original lecture PDF
+        if self.path != self.saved_copy and not self.path.lower().endswith("_annotated.pdf"):
+            self.save_as()
+            return
         try:
             self.doc.saveIncr()
             self.dirty = False
@@ -448,17 +742,21 @@ class MainWindow(QMainWindow):
     def save_as(self):
         if not self.doc:
             return
-        base = os.path.splitext(self.path or "document.pdf")[0] + "_annotated.pdf"
+        base = os.path.splitext(self.path or "document.pdf")[0].removesuffix("_annotated") + "_annotated.pdf"
         path, _ = QFileDialog.getSaveFileName(self, "Save As", base, "PDF files (*.pdf)")
         if not path:
             return
         if os.path.abspath(path) == os.path.abspath(self.path or ""):
-            self.save()
+            if path == self.saved_copy or path.lower().endswith("_annotated.pdf"):
+                self.save()
+            else:
+                QMessageBox.warning(self, "Original protected", "Choose a different file name.")
             return
         try:
             page = self.viewer.current_page()
             self.doc.save(path, garbage=3, deflate=True)
             self.dirty = False
+            self.saved_copy = path
             self.open_pdf(path, goto=page)
             self.statusBar().showMessage(f"Saved to {path}")
         except Exception as e:
@@ -506,6 +804,16 @@ class MainWindow(QMainWindow):
                 annot.set_colors(stroke=self.rgb())
                 annot.update()
             elif tool == "note":
+                pt = fitz.Point(*data)
+                for old in page.annots() or []:
+                    if old.type[0] == fitz.PDF_ANNOT_TEXT and old.rect.contains(pt):
+                        text, ok = QInputDialog.getMultiLineText(
+                            self, "Sticky note", "Note text:", old.info["content"])
+                        if ok and text.strip() and text != old.info["content"]:
+                            old.set_info(content=text)
+                            old.update()
+                            self.mark_changed(pno)
+                        return
                 text, ok = QInputDialog.getMultiLineText(self, "Sticky note", "Note text:")
                 if not ok or not text.strip():
                     return
@@ -515,12 +823,23 @@ class MainWindow(QMainWindow):
             elif tool == "ink":
                 annot = page.add_ink_annot([data])
                 annot.set_colors(stroke=self.rgb())
-                annot.set_border(width=2)
+                annot.set_border(width=self.viewer.pen_width)
                 annot.update()
             elif tool == "rect":
                 annot = page.add_rect_annot(fitz.Rect(*data))
                 annot.set_colors(stroke=self.rgb())
                 annot.set_border(width=1.5)
+                annot.update()
+            elif tool in SHAPE_TOOLS:
+                a, b = fitz.Point(*data[:2]), fitz.Point(*data[2:])
+                if tool == "ellipse":
+                    annot = page.add_circle_annot(fitz.Rect(a, b).normalize())
+                else:
+                    annot = page.add_line_annot(a, b)
+                    if tool == "arrow":
+                        annot.set_line_ends(fitz.PDF_ANNOT_LE_NONE, fitz.PDF_ANNOT_LE_OPEN_ARROW)
+                annot.set_colors(stroke=self.rgb())
+                annot.set_border(width=self.viewer.pen_width)
                 annot.update()
             elif tool == "text":
                 text, ok = QInputDialog.getMultiLineText(self, "Text box", "Text:")

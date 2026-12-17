@@ -2,6 +2,7 @@ import sys
 import os
 import time
 import fitz  # PyMuPDF
+import teach_extras                 # below "import fitz"
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QSize, Signal
 from PySide6.QtGui import (QImage, QPixmap, QAction, QKeySequence, QPainter, QColor,
                            QIcon, QPen, QPolygonF, QActionGroup, QCursor, QPainterPath)
@@ -955,7 +956,8 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    win = MainWindow()
+    win = MainWindow() 
+    teach_extras.install(win)       # add this right after it
     win.show()
     if len(sys.argv) > 1:
         win.open_pdf(sys.argv[1])

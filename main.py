@@ -9,7 +9,7 @@ from PySide6.QtGui import (QImage, QPixmap, QAction, QKeySequence, QPainter, QCo
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QScrollArea, QWidget, QVBoxLayout, QFileDialog,
     QDockWidget, QListWidget, QListWidgetItem, QLineEdit, QSpinBox, QLabel,
-    QInputDialog, QMessageBox, QColorDialog, QDialog, QTextBrowser, QToolBar, QToolTip,
+    QInputDialog, QMessageBox, QColorDialog, QDialog, QTextBrowser, QToolBar, QToolTip, QToolButton,
 )
 
 RECT_TOOLS = ("highlight", "underline", "strike", "rect", "text")
@@ -18,6 +18,7 @@ RECT_TOOLS = ("highlight", "underline", "strike", "rect", "text")
 SHAPE_TOOLS = ("line", "arrow", "ellipse")
 FADE_SHAPE_TOOLS = ("fade_line", "fade_rect", "fade_ellipse")
 COPY_TOOLS = ("copy_text", "copy_image")
+AUTO_HIDE_ON_TOOL = True   # hide the toolbars again as soon as you pick a tool (set False to keep them open)
 FADE_MS = 3000          # how long fading pen / shapes stay on screen
 FADE_TEXT_MS = 5000     # how long temporary text stays (a bit longer so it can be read)
 FADE_TEXT_SIZE = 22     # temporary text size (in PDF points)
@@ -46,6 +47,7 @@ HELP_ROWS = [
     ("Pages and recording", None, None),
     ("Whiteboard", "W", "Adds a blank page after the current one."),
     ("Delete whiteboard", "Ctrl+Delete", "Deletes the current page, only if you added it with W. Cannot be undone."),
+    ("Show / hide toolbars", "F2 or the ☰ button", "Toolbars start hidden so the page stays clean. Picking a tool hides them again. All shortcuts work while they are hidden."),
     ("Pages sidebar", "F4", "Shows or hides the page thumbnails on the left."),
     ("Presentation mode", "F11 / Esc", "Full screen with menus hidden."),
     ("Floating tools", "P", "Shows or hides a small tool strip on screen. It appears in your recording."),
@@ -328,6 +330,7 @@ class Viewer(QScrollArea):
     pageChanged = Signal(int)
     zoomChanged = Signal(float)
     annotRequested = Signal(str, int, object)
+    resized = Signal()
 
     def __init__(self):
         super().__init__()
@@ -449,6 +452,7 @@ class Viewer(QScrollArea):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.timer.start()
+        self.resized.emit()
 
 
 class MainWindow(QMainWindow):
@@ -635,6 +639,26 @@ class MainWindow(QMainWindow):
         esc.triggered.connect(lambda: self.isFullScreen() and self.toggle_present())
         self.addAction(esc)
 
+        # toolbars start hidden; the small button (or F2) shows them
+        self.menu_btn = QToolButton(self.viewer)
+        self.menu_btn.setToolTip("Show / hide toolbars (F2)")
+        self.menu_btn.setFixedSize(36, 30)
+        self.menu_btn.setCursor(Qt.ArrowCursor)
+        self.menu_btn.setStyleSheet(
+            "QToolButton{background:rgba(40,40,40,170);color:white;border:none;border-radius:5px;font-size:16px;}"
+            "QToolButton:hover{background:rgba(40,40,40,240);}")
+        self.menu_btn.clicked.connect(self.toggle_bars)
+        f2 = QAction(self)
+        f2.setShortcut(QKeySequence("F2"))
+        f2.triggered.connect(self.toggle_bars)
+        self.addAction(f2)
+        self.viewer.resized.connect(self.place_menu_btn)
+        self.bars_on = True
+        self.bars_were_on = False
+        self.set_bars_visible(False)
+        self.place_menu_btn()
+        self.menu_btn.show()
+
     # ---------- teaching ----------
     def toggle_present(self):
         entering = not self.isFullScreen()
@@ -642,8 +666,13 @@ class MainWindow(QMainWindow):
             self.was_maximized = self.isMaximized()
             self.old_zoom = self.viewer.zoom
             self.dock_was_visible = self.dock.isVisible()
-        for w in (self.tb, self.tb2, self.aids, self.tools_bar, self.temp_bar, self.tb3, self.statusBar()):
-            w.setVisible(not entering)
+        if entering:
+            self.bars_were_on = self.bars_on
+            self.set_bars_visible(False)
+        else:
+            self.set_bars_visible(self.bars_were_on)
+        self.statusBar().setVisible(not entering)
+        self.menu_btn.setVisible(not entering)
         self.dock.setVisible(False if entering else self.dock_was_visible)
         if entering:
             self.showFullScreen()
@@ -688,12 +717,27 @@ class MainWindow(QMainWindow):
         self.update_title()
         QTimer.singleShot(200, lambda: self.viewer.goto_page(goto))
 
+    def set_bars_visible(self, on):
+        self.bars_on = on
+        for b in (self.tb, self.tb2, self.aids, self.tools_bar, self.temp_bar, self.tb3):
+            b.setVisible(on)
+        self.menu_btn.setText("✕" if on else "☰")
+
+    def toggle_bars(self):
+        self.set_bars_visible(not self.bars_on)
+
+    def place_menu_btn(self):
+        v = self.viewer
+        self.menu_btn.move(v.width() - self.menu_btn.width() - v.verticalScrollBar().width() - 8, 8)
+        self.menu_btn.raise_()
+
     def toggle_overlay(self, name):
         setattr(self.overlay, name, not getattr(self.overlay, name))
         if name == "curtain":
             self.overlay.reveal = 0.2
         self.overlay.refresh()
         self.palette_bar.raise_()
+        self.menu_btn.raise_()
 
     def move_curtain(self, step):
         self.overlay.reveal = max(0.0, min(1.0, self.overlay.reveal + step))
@@ -765,6 +809,8 @@ class MainWindow(QMainWindow):
                  "copy_image": "Copy Image: drag over an area, then paste anywhere",
                  "erase_word": "Erase Word: click one word to remove just its highlight/underline/strikeout"}
         self.statusBar().showMessage(names.get(key, ""))
+        if AUTO_HIDE_ON_TOOL and self.bars_on:
+            self.set_bars_visible(False)
 
     def pick_color(self):
         c = QColorDialog.getColor(self.viewer.color, self, "Pick color")

@@ -1,13 +1,15 @@
 """Whiteboard text editor and lesson extras. Use: teach_extras.install(win)"""
 import os
 import time
+import hashlib
+import tempfile
 import fitz
 from PySide6.QtCore import Qt, QTimer, QSizeF, QRectF, QMarginsF, QByteArray, QBuffer, QIODevice, QObject, QEvent
 from PySide6.QtGui import (QAction, QKeySequence, QPainter, QColor, QFont, QImage, QPdfWriter, QPageSize,
                            QTextCharFormat, QTextListFormat, QTextTableFormat, QTextImageFormat, QTextDocument,
                            QPalette, QAbstractTextDocumentLayout)
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QToolBar, QTextEdit, QFontComboBox, QSpinBox, QLabel,
-                               QColorDialog, QFileDialog, QInputDialog, QMessageBox, QDialogButtonBox)
+from PySide6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QToolBar, QTextEdit, QFontComboBox, QSpinBox,
+                               QLabel, QColorDialog, QFileDialog, QInputDialog, QMessageBox, QDialogButtonBox)
 
 PX = 96 / 72  # editor pixels per PDF point
 
@@ -296,14 +298,32 @@ def export_png(win):
         win.doc[n].get_pixmap(matrix=fitz.Matrix(3, 3)).save(path)
 
 
+def backup_path(win):
+    """Backups live in the system temp folder, never beside your PDF."""
+    folder = os.path.join(tempfile.gettempdir(), "pdf_studio_backups")
+    os.makedirs(folder, exist_ok=True)
+    tag = hashlib.md5(os.path.abspath(win.path).encode("utf-8")).hexdigest()[:8]
+    name = os.path.splitext(os.path.basename(win.path))[0]
+    return os.path.join(folder, f"{name}_{tag}_backup.pdf")
+
+
 def backup(win):
-    if win.doc and win.dirty:
-        path = os.path.splitext(win.path)[0] + "_backup.pdf"
+    if win.doc and win.path and win.dirty:
         try:
+            path = backup_path(win)
             win.doc.save(path)
-            win.statusBar().showMessage(f"Backup saved: {os.path.basename(path)}", 3000)
+            win.statusBar().showMessage(f"Backup saved: {path}", 3000)
         except Exception as e:
             win.statusBar().showMessage(f"Backup failed: {e}")
+
+
+def remove_backup(win):
+    """Delete the backup on a normal exit. After a crash it stays, so you can recover your work."""
+    if win.path:
+        try:
+            os.remove(backup_path(win))
+        except OSError:
+            pass
 
 
 class DropOpen(QObject):
@@ -345,6 +365,8 @@ def install(win):
         timer = QTimer(win)
         timer.timeout.connect(fn)
         timer.start(interval)
+
+    QApplication.instance().aboutToQuit.connect(lambda: remove_backup(win))
 
     win.setAcceptDrops(True)
     win.installEventFilter(DropOpen(win))

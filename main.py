@@ -16,6 +16,7 @@ RECT_TOOLS = ("highlight", "underline", "strike", "rect", "text")
 
 
 SHAPE_TOOLS = ("line", "arrow", "ellipse")
+FADE_SHAPE_TOOLS = ("fade_line", "fade_rect", "fade_ellipse")
 
 HELP_ROWS = [
     ("Drawing and marking", None, None),
@@ -23,6 +24,7 @@ HELP_ROWS = [
     ("Highlight / Underline / Strikeout", "I / U / S", "Drag across words in the PDF. Needs selectable text, not a scan."),
     ("Draw", "D", "Hold the mouse button and write freehand."),
     ("Fading pen", "F", "Draw to circle something. It vanishes after 3 seconds and is never saved."),
+    ("Fade Line / Box / Circle", "Shift+G / Shift+B / Shift+O", "Drag to draw a shape that vanishes after 3 seconds and is never saved."),
     ("Line / Arrow / Circle", "G / A / O", "Drag from the start point to the end point. Arrows point at the end."),
     ("Box", "B", "Drag to draw a rectangle."),
     ("Text", "T", "Drag a box, then type."),
@@ -148,7 +150,7 @@ class PageWidget(QWidget):
         elif tool in ("note", "erase"):
             z = self.zoom
             self.viewer.annotRequested.emit(tool, self.index, (pos.x() / z, pos.y() / z))
-        elif tool in RECT_TOOLS + SHAPE_TOOLS:
+        elif tool in RECT_TOOLS + SHAPE_TOOLS + FADE_SHAPE_TOOLS:
             self.drag_start = pos
             self.drag_cur = pos
         elif tool in ("ink", "fade"):
@@ -182,6 +184,12 @@ class PageWidget(QWidget):
             self.ink.append(pos)
             self.update()
 
+    def start_fade_timer(self):
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self.drop_fade)
+        timer.start(3000)
+
     def mouseReleaseEvent(self, e):
         tool = self.viewer.tool
         z = self.zoom
@@ -201,6 +209,16 @@ class PageWidget(QWidget):
             if r.width() > 3 and r.height() > 3:
                 self.viewer.annotRequested.emit(
                     tool, self.index, (r.left() / z, r.top() / z, r.right() / z, r.bottom() / z))
+        elif self.drag_start is not None and tool in FADE_SHAPE_TOOLS:
+            a, b = self.drag_start, self.drag_cur
+            self.drag_start = self.drag_cur = None
+            self.update()
+            if (b - a).manhattanLength() > 5:
+                pt_a = QPointF(a.x() / z, a.y() / z)
+                pt_b = QPointF(b.x() / z, b.y() / z)
+                self.fading.append((tool, (pt_a, pt_b)))
+                self.update()
+                self.start_fade_timer()
         elif tool == "ink" and self.ink:
             pts = [(p.x() / z, p.y() / z) for p in self.ink]
             self.ink = []
@@ -208,13 +226,10 @@ class PageWidget(QWidget):
             if len(pts) > 1:
                 self.viewer.annotRequested.emit("ink", self.index, pts)
         elif tool == "fade" and self.ink:
-            self.fading.append([QPointF(p.x() / z, p.y() / z) for p in self.ink])
+            self.fading.append(("ink", [QPointF(p.x() / z, p.y() / z) for p in self.ink]))
             self.ink = []
             self.update()
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(self.drop_fade)
-            timer.start(3000)
+            self.start_fade_timer()
 
     def drop_fade(self):
         if self.fading:
@@ -239,17 +254,26 @@ class PageWidget(QWidget):
         c = QColor(self.viewer.color)
         if self.drag_start is not None and self.drag_cur is not None:
             r = QRectF(self.drag_start, self.drag_cur).normalized()
+            tool = self.viewer.tool
+            is_fade = tool in FADE_SHAPE_TOOLS
+            if is_fade:
+                c = QColor(self.viewer.fade_color)
             fill = QColor(c)
             fill.setAlpha(70)
             p.setBrush(fill)
             p.setPen(QPen(c, 1))
-            tool = self.viewer.tool
-            if tool in ("line", "arrow"):
+            if tool in ("line", "arrow", "fade_line"):
                 p.setPen(QPen(c, self.viewer.pen_width * z))
                 p.drawLine(self.drag_start, self.drag_cur)
-            elif tool == "ellipse":
+            elif tool in ("ellipse", "fade_ellipse"):
+                if is_fade:
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(c, self.viewer.pen_width * z))
                 p.drawEllipse(r)
             else:
+                if is_fade:
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(c, self.viewer.pen_width * z))
                 p.drawRect(r)
         if len(self.ink) > 1:
             p.setBrush(Qt.NoBrush)
@@ -257,8 +281,15 @@ class PageWidget(QWidget):
             p.drawPolyline(QPolygonF(self.ink))
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(self.viewer.fade_color, self.viewer.pen_width * z, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        for stroke in self.fading:
-            p.drawPolyline(QPolygonF([q * z for q in stroke]))
+        for kind, data in self.fading:
+            if kind == "ink":
+                p.drawPolyline(QPolygonF([q * z for q in data]))
+            elif kind == "fade_line":
+                p.drawLine(data[0] * z, data[1] * z)
+            elif kind == "fade_rect":
+                p.drawRect(QRectF(data[0] * z, data[1] * z).normalized())
+            elif kind == "fade_ellipse":
+                p.drawEllipse(QRectF(data[0] * z, data[1] * z).normalized())
         if self.laser is not None:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 0, 0, 80))
@@ -406,7 +437,8 @@ class MainWindow(QMainWindow):
             "highlight": (255, 220, 0), "underline": (0, 150, 0), "strike": (220, 0, 0),
             "ink": (220, 0, 0), "rect": (220, 0, 0), "text": (0, 0, 0),
             "note": (255, 220, 0), "fade": (255, 80, 0), "line": (0, 70, 200),
-            "arrow": (220, 0, 0), "ellipse": (220, 0, 0)}.items()}
+            "arrow": (220, 0, 0), "ellipse": (220, 0, 0),
+            "fade_line": (255, 80, 0), "fade_rect": (255, 80, 0), "fade_ellipse": (255, 80, 0)}.items()}
         self.dirty = False
         self.undo_stack = []
         self.hits = []
@@ -495,7 +527,12 @@ class MainWindow(QMainWindow):
                  ("Strikeout", "strike"), ("Note", "note"), ("Draw", "ink"),
                  ("Box", "rect"), ("Text", "text"), ("Eraser", "erase"),
                  ("Laser", "laser"), ("Fading pen", "fade"),
-                 ("Line", "line"), ("Arrow", "arrow"), ("Circle", "ellipse")]
+                 ("Line", "line"), ("Arrow", "arrow"), ("Circle", "ellipse"),
+                 ("Fade Line", "fade_line"), ("Fade Box", "fade_rect"), ("Fade Circle", "fade_ellipse")]
+        shortcuts = {"hand": "H", "highlight": "I", "underline": "U", "strike": "S",
+                     "note": "N", "ink": "D", "rect": "B", "text": "T", "erase": "E",
+                     "laser": "L", "fade": "F", "line": "G", "arrow": "A", "ellipse": "O",
+                     "fade_line": "Shift+G", "fade_rect": "Shift+B", "fade_ellipse": "Shift+O"}
         for label, key in tools:
             a = QAction(label, self)
             a.setCheckable(True)
@@ -504,9 +541,7 @@ class MainWindow(QMainWindow):
             group.addAction(a)
             tb2.addAction(a)
             self.addAction(a)
-            a.setShortcut({"hand": "H", "highlight": "I", "underline": "U", "strike": "S",
-                           "note": "N", "ink": "D", "rect": "B", "text": "T", "erase": "E",
-                           "laser": "L", "fade": "F", "line": "G", "arrow": "A", "ellipse": "O"}[key])
+            a.setShortcut(shortcuts[key])
         tb2.addSeparator()
         act(tb2, "Color…", None, self.pick_color)
         act(tb2, "Undo", "Ctrl+Z", self.undo)
@@ -667,7 +702,10 @@ class MainWindow(QMainWindow):
                  "ink": "Draw: hold mouse and draw", "rect": "Box: drag a rectangle",
                  "text": "Text: drag a box, then type", "erase": "Eraser: click an annotation to delete it",
                  "laser": "Laser: move the mouse to point", "fade": "Fading pen: strokes vanish after 3 seconds",
-                 "line": "Line: drag", "arrow": "Arrow: drag towards the target", "ellipse": "Circle: drag"}
+                 "line": "Line: drag", "arrow": "Arrow: drag towards the target", "ellipse": "Circle: drag",
+                 "fade_line": "Fade Line: vanishes after 3 seconds",
+                 "fade_rect": "Fade Box: vanishes after 3 seconds",
+                 "fade_ellipse": "Fade Circle: vanishes after 3 seconds"}
         self.statusBar().showMessage(names.get(key, ""))
 
     def pick_color(self):
@@ -676,7 +714,7 @@ class MainWindow(QMainWindow):
             self.viewer.color = c
             if self.viewer.tool in self.colors:
                 self.colors[self.viewer.tool] = c
-            if self.viewer.tool == "fade":
+            if self.viewer.tool in ("fade",) + FADE_SHAPE_TOOLS:
                 self.viewer.fade_color = c
 
     def rgb(self):
@@ -956,7 +994,7 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    win = MainWindow() 
+    win = MainWindow()
     teach_extras.install(win)       # add this right after it
     win.show()
     if len(sys.argv) > 1:

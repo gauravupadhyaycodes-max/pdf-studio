@@ -32,6 +32,7 @@ HELP_ROWS = [
     ("Text", "T", "Drag a box, then type."),
     ("Note", "N", "Click to add a note. Hover over its icon to read it. With Note selected, click the icon to read or edit it."),
     ("Eraser", "E", "Click a saved mark to delete it."),
+    ("Erase Word", "Shift+E", "Click one word inside a highlight, underline or strikeout to remove only that word's mark. The rest stays."),
     ("Color / Thickness", "Color button, [ ]", "Each tool remembers its color. [ is thinner, ] is thicker."),
     ("Undo", "Ctrl+Z", "Removes the last mark."),
     ("Directing attention", None, None),
@@ -150,7 +151,7 @@ class PageWidget(QWidget):
                                self.viewer.horizontalScrollBar().value(),
                                self.viewer.verticalScrollBar().value())
             self.setCursor(Qt.ClosedHandCursor)
-        elif tool in ("note", "erase"):
+        elif tool in ("note", "erase", "erase_word"):
             z = self.zoom
             self.viewer.annotRequested.emit(tool, self.index, (pos.x() / z, pos.y() / z))
         elif tool in RECT_TOOLS + SHAPE_TOOLS + FADE_SHAPE_TOOLS + COPY_TOOLS:
@@ -538,12 +539,14 @@ class MainWindow(QMainWindow):
                  ("Laser", "laser"), ("Fading pen", "fade"),
                  ("Line", "line"), ("Arrow", "arrow"), ("Circle", "ellipse"),
                  ("Fade Line", "fade_line"), ("Fade Box", "fade_rect"), ("Fade Circle", "fade_ellipse"),
-                 ("Copy Text", "copy_text"), ("Copy Image", "copy_image")]
+                 ("Copy Text", "copy_text"), ("Copy Image", "copy_image"),
+                 ("Erase Word", "erase_word")]
         shortcuts = {"hand": "H", "highlight": "I", "underline": "U", "strike": "S",
                      "note": "N", "ink": "D", "rect": "B", "text": "T", "erase": "E",
                      "laser": "L", "fade": "F", "line": "G", "arrow": "A", "ellipse": "O",
                      "fade_line": "Shift+G", "fade_rect": "Shift+B", "fade_ellipse": "Shift+O",
-                     "copy_text": "Y", "copy_image": "Shift+Y"}
+                     "copy_text": "Y", "copy_image": "Shift+Y",
+                     "erase_word": "Shift+E"}
         for label, key in tools:
             a = QAction(label, self)
             a.setCheckable(True)
@@ -720,7 +723,8 @@ class MainWindow(QMainWindow):
                  "fade_rect": "Fade Box: vanishes after 3 seconds",
                  "fade_ellipse": "Fade Circle: vanishes after 3 seconds",
                  "copy_text": "Copy Text: drag over words, then paste anywhere",
-                 "copy_image": "Copy Image: drag over an area, then paste anywhere"}
+                 "copy_image": "Copy Image: drag over an area, then paste anywhere",
+                 "erase_word": "Erase Word: click one word to remove just its highlight/underline/strikeout"}
         self.statusBar().showMessage(names.get(key, ""))
 
     def pick_color(self):
@@ -927,6 +931,58 @@ class MainWindow(QMainWindow):
                 img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
                 QApplication.clipboard().setImage(img)
                 self.statusBar().showMessage("Copied image. Paste with Ctrl+V in another app.")
+                return
+            elif tool == "erase_word":
+                pt = fitz.Point(*data)
+                kinds = {fitz.PDF_ANNOT_HIGHLIGHT: page.add_highlight_annot,
+                         fitz.PDF_ANNOT_UNDERLINE: page.add_underline_annot,
+                         fitz.PDF_ANNOT_STRIKE_OUT: page.add_strikeout_annot,
+                         fitz.PDF_ANNOT_SQUIGGLY: page.add_squiggly_annot}
+                target, all_rects, hit = None, [], None
+                for a in page.annots() or []:
+                    if a.type[0] not in kinds:
+                        continue
+                    v = a.vertices or []
+                    rects = []
+                    for i in range(0, len(v) - 3, 4):      # 4 points = one word/line piece
+                        xs = [p[0] for p in v[i:i + 4]]
+                        ys = [p[1] for p in v[i:i + 4]]
+                        rects.append(fitz.Rect(min(xs), min(ys), max(xs), max(ys)))
+                    for k, r in enumerate(rects):
+                        if r.contains(pt):
+                            target, all_rects, hit = a, rects, k
+                if target is None:
+                    self.statusBar().showMessage("No highlight, underline or strikeout there.")
+                    return
+                r = all_rects[hit]
+                # find the word being clicked inside that piece
+                cands = []
+                for w in page.get_text("words"):
+                    wr = fitz.Rect(w[:4])
+                    if r.contains(fitz.Point((wr.x0 + wr.x1) / 2, (wr.y0 + wr.y1) / 2)):
+                        cands.append(wr)
+                word = min(cands, key=lambda c: 0 if c.contains(pt) else min(abs(pt.x - c.x0), abs(pt.x - c.x1)),
+                           default=None)
+                remaining = [x for k, x in enumerate(all_rects) if k != hit]
+                if word is not None and r.width > word.width + 2:    # piece covers several words: split it
+                    if word.x0 - r.x0 > 1:
+                        remaining.append(fitz.Rect(r.x0, r.y0, word.x0, r.y1))
+                    if r.x1 - word.x1 > 1:
+                        remaining.append(fitz.Rect(word.x1, r.y0, r.x1, r.y1))
+                kind, colors = target.type[0], target.colors
+                opacity, content = target.opacity, target.info.get("content", "")
+                page.delete_annot(target)
+                if remaining:
+                    new = kinds[kind](quads=[x.quad for x in remaining])
+                    if colors.get("stroke"):
+                        new.set_colors(stroke=colors["stroke"])
+                    if 0 <= opacity < 1:
+                        new.set_opacity(opacity)
+                    if content:
+                        new.set_info(content=content)
+                    new.update()
+                self.mark_changed(pno)
+                self.statusBar().showMessage("Erased that word's mark")
                 return
             elif tool == "erase":
                 pt = fitz.Point(*data)

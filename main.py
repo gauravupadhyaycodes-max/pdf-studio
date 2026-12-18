@@ -18,6 +18,9 @@ RECT_TOOLS = ("highlight", "underline", "strike", "rect", "text")
 SHAPE_TOOLS = ("line", "arrow", "ellipse")
 FADE_SHAPE_TOOLS = ("fade_line", "fade_rect", "fade_ellipse")
 COPY_TOOLS = ("copy_text", "copy_image")
+FADE_MS = 3000          # how long fading pen / shapes stay on screen
+FADE_TEXT_MS = 5000     # how long temporary text stays (a bit longer so it can be read)
+FADE_TEXT_SIZE = 22     # temporary text size (in PDF points)
 
 HELP_ROWS = [
     ("Drawing and marking", None, None),
@@ -26,6 +29,7 @@ HELP_ROWS = [
     ("Draw", "D", "Hold the mouse button and write freehand."),
     ("Fading pen", "F", "Draw to circle something. It vanishes after 3 seconds and is never saved."),
     ("Fade Line / Box / Circle", "Shift+G / Shift+B / Shift+O", "Drag to draw a shape that vanishes after 3 seconds and is never saved."),
+    ("Fade Text", "Shift+T", "Click where you want text, type it, and it appears for 5 seconds then vanishes. Never saved."),
     ("Copy Text / Copy Image", "Y / Shift+Y", "Drag over words to copy the text, or over any area to copy a picture. Then paste into another app."),
     ("Line / Arrow / Circle", "G / A / O", "Drag from the start point to the end point. Arrows point at the end."),
     ("Box", "B", "Drag to draw a rectangle."),
@@ -151,6 +155,8 @@ class PageWidget(QWidget):
                                self.viewer.horizontalScrollBar().value(),
                                self.viewer.verticalScrollBar().value())
             self.setCursor(Qt.ClosedHandCursor)
+        elif tool == "fade_text":
+            QTimer.singleShot(0, lambda p=pos: self.add_fade_text(p))
         elif tool in ("note", "erase", "erase_word"):
             z = self.zoom
             self.viewer.annotRequested.emit(tool, self.index, (pos.x() / z, pos.y() / z))
@@ -188,11 +194,20 @@ class PageWidget(QWidget):
             self.ink.append(pos)
             self.update()
 
-    def start_fade_timer(self):
+    def add_fading(self, item, ms=FADE_MS):
+        """Show a temporary mark, then remove exactly that mark after ms milliseconds."""
+        self.fading.append(item)
+        self.update()
         timer = QTimer(self)
         timer.setSingleShot(True)
-        timer.timeout.connect(self.drop_fade)
-        timer.start(3000)
+        timer.timeout.connect(lambda: self.drop_fade(item))
+        timer.start(ms)
+
+    def add_fade_text(self, pos):
+        text, ok = QInputDialog.getMultiLineText(self, "Temporary text", "Text (vanishes after a few seconds):")
+        if ok and text.strip():
+            z = self.zoom
+            self.add_fading(("fade_text", (QPointF(pos.x() / z, pos.y() / z), text)), FADE_TEXT_MS)
 
     def mouseReleaseEvent(self, e):
         tool = self.viewer.tool
@@ -220,9 +235,7 @@ class PageWidget(QWidget):
             if (b - a).manhattanLength() > 5:
                 pt_a = QPointF(a.x() / z, a.y() / z)
                 pt_b = QPointF(b.x() / z, b.y() / z)
-                self.fading.append((tool, (pt_a, pt_b)))
-                self.update()
-                self.start_fade_timer()
+                self.add_fading((tool, (pt_a, pt_b)))
         elif tool == "ink" and self.ink:
             pts = [(p.x() / z, p.y() / z) for p in self.ink]
             self.ink = []
@@ -230,15 +243,16 @@ class PageWidget(QWidget):
             if len(pts) > 1:
                 self.viewer.annotRequested.emit("ink", self.index, pts)
         elif tool == "fade" and self.ink:
-            self.fading.append(("ink", [QPointF(p.x() / z, p.y() / z) for p in self.ink]))
+            stroke = ("ink", [QPointF(p.x() / z, p.y() / z) for p in self.ink])
             self.ink = []
-            self.update()
-            self.start_fade_timer()
+            self.add_fading(stroke)
 
-    def drop_fade(self):
-        if self.fading:
-            self.fading.pop(0)
-            self.update()
+    def drop_fade(self, item):
+        for i, it in enumerate(self.fading):
+            if it is item:
+                del self.fading[i]
+                self.update()
+                break
 
     def leaveEvent(self, e):
         self.laser = None
@@ -294,6 +308,14 @@ class PageWidget(QWidget):
                 p.drawRect(QRectF(data[0] * z, data[1] * z).normalized())
             elif kind == "fade_ellipse":
                 p.drawEllipse(QRectF(data[0] * z, data[1] * z).normalized())
+            elif kind == "fade_text":
+                f = p.font()
+                f.setPixelSize(max(8, int(FADE_TEXT_SIZE * z)))
+                p.setFont(f)
+                fm = p.fontMetrics()
+                origin = data[0] * z
+                for n, line in enumerate(data[1].split("\n")):
+                    p.drawText(QPointF(origin.x(), origin.y() + fm.ascent() + n * fm.lineSpacing()), line)
         if self.laser is not None:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 0, 0, 80))
@@ -443,7 +465,7 @@ class MainWindow(QMainWindow):
             "note": (255, 220, 0), "fade": (255, 80, 0), "line": (0, 70, 200),
             "arrow": (220, 0, 0), "ellipse": (220, 0, 0),
             "fade_line": (255, 80, 0), "fade_rect": (255, 80, 0), "fade_ellipse": (255, 80, 0),
-            "copy_text": (0, 120, 255), "copy_image": (0, 120, 255)}.items()}
+            "copy_text": (0, 120, 255), "copy_image": (0, 120, 255), "fade_text": (255, 80, 0)}.items()}
         self.dirty = False
         self.undo_stack = []
         self.hits = []
@@ -529,38 +551,60 @@ class MainWindow(QMainWindow):
         self.match_label.setMinimumWidth(120)
         tb2.addWidget(self.match_label)
 
-        tb2.addSeparator()
-        tb2.addWidget(QLabel(" Tools: "))
+        # view aids share the search row
+        aids = self.addToolBar("Aids")
+        aids.setMovable(False)
+        act(aids, "Thinner ([)", "[", lambda: self.change_width(-1))
+        act(aids, "Thicker (])", "]", lambda: self.change_width(1))
+        act(aids, "Spotlight (Q)", "Q", lambda: self.toggle_overlay("spot"))
+        act(aids, "Curtain (C)", "C", lambda: self.toggle_overlay("curtain"))
+        act(aids, "Floating tools (P)", "P", lambda: self.palette_bar.setVisible(not self.palette_bar.isVisible()))
+        act(aids, "Help (F1)", "F1", self.show_help)
+
+        # marking tools on their own row, temporary + copy tools on the next
+        self.addToolBarBreak()
+        tools_bar = self.addToolBar("Mark")
+        tools_bar.setMovable(False)
+        tools_bar.addWidget(QLabel(" Tools: "))
+        self.addToolBarBreak()
+        temp_bar = self.addToolBar("Temporary and copy")
+        temp_bar.setMovable(False)
+        temp_bar.addWidget(QLabel(" Temporary / copy: "))
         group = QActionGroup(self)
         group.setExclusive(True)
-        tools = [("✋ Hand", "hand"), ("Highlight", "highlight"), ("Underline", "underline"),
-                 ("Strikeout", "strike"), ("Note", "note"), ("Draw", "ink"),
-                 ("Box", "rect"), ("Text", "text"), ("Eraser", "erase"),
-                 ("Laser", "laser"), ("Fading pen", "fade"),
-                 ("Line", "line"), ("Arrow", "arrow"), ("Circle", "ellipse"),
-                 ("Fade Line", "fade_line"), ("Fade Box", "fade_rect"), ("Fade Circle", "fade_ellipse"),
-                 ("Copy Text", "copy_text"), ("Copy Image", "copy_image"),
-                 ("Erase Word", "erase_word")]
+        mark_tools = [("✋ Hand", "hand"), ("Highlight", "highlight"), ("Underline", "underline"),
+                      ("Strikeout", "strike"), ("Note", "note"), ("Draw", "ink"),
+                      ("Box", "rect"), ("Text", "text"), ("Line", "line"), ("Arrow", "arrow"),
+                      ("Circle", "ellipse"), ("Eraser", "erase"), ("Erase Word", "erase_word")]
+        temp_tools = [("Laser", "laser"), ("Fading pen", "fade"),
+                      ("Fade Line", "fade_line"), ("Fade Box", "fade_rect"), ("Fade Circle", "fade_ellipse"),
+                      ("Fade Text", "fade_text"),
+                      ("Copy Text", "copy_text"), ("Copy Image", "copy_image")]
         shortcuts = {"hand": "H", "highlight": "I", "underline": "U", "strike": "S",
                      "note": "N", "ink": "D", "rect": "B", "text": "T", "erase": "E",
                      "laser": "L", "fade": "F", "line": "G", "arrow": "A", "ellipse": "O",
                      "fade_line": "Shift+G", "fade_rect": "Shift+B", "fade_ellipse": "Shift+O",
+                     "fade_text": "Shift+T",
                      "copy_text": "Y", "copy_image": "Shift+Y",
                      "erase_word": "Shift+E"}
-        for label, key in tools:
-            a = QAction(label, self)
-            a.setCheckable(True)
-            a.setChecked(key == "hand")
-            a.triggered.connect(lambda checked, k=key: self.set_tool(k))
-            group.addAction(a)
-            tb2.addAction(a)
-            self.addAction(a)
-            a.setShortcut(shortcuts[key])
-        tb2.addSeparator()
-        act(tb2, "Color…", None, self.pick_color)
-        act(tb2, "Undo", "Ctrl+Z", self.undo)
+        for bar, items in ((tools_bar, mark_tools), (temp_bar, temp_tools)):
+            for label, key in items:
+                a = QAction(label, self)
+                a.setCheckable(True)
+                a.setChecked(key == "hand")
+                a.triggered.connect(lambda checked, k=key: self.set_tool(k))
+                group.addAction(a)
+                bar.addAction(a)
+                self.addAction(a)
+                a.setShortcut(shortcuts[key])
+        tools_bar.addSeparator()
+        act(tools_bar, "Color…", None, self.pick_color)
+        act(tools_bar, "Undo", "Ctrl+Z", self.undo)
+        temp_bar.addSeparator()
+        act(temp_bar, "Color…", None, self.pick_color)
 
         self.tb, self.tb2 = tb, tb2
+        self.aids, self.tools_bar, self.temp_bar = aids, tools_bar, temp_bar
         self.addToolBarBreak()
         self.tb3 = self.addToolBar("Teaching")
         act(self.tb3, "Present (F11)", "F11", self.toggle_present)
@@ -568,13 +612,7 @@ class MainWindow(QMainWindow):
         act(self.tb3, "Start clock (R)", "R", self.start_clock)
         act(self.tb3, "New topic (M)", "M", lambda: self.add_marker("NEW TOPIC"))
         act(self.tb3, "Mistake (X)", "X", lambda: self.add_marker("MISTAKE, cut this"))
-        act(self.tb3, "Thinner ([)", "[", lambda: self.change_width(-1))
-        act(self.tb3, "Thicker (])", "]", lambda: self.change_width(1))
         act(self.tb3, "Delete board", "Ctrl+Del", self.delete_whiteboard)
-        act(self.tb3, "Spotlight (Q)", "Q", lambda: self.toggle_overlay("spot"))
-        act(self.tb3, "Curtain (C)", "C", lambda: self.toggle_overlay("curtain"))
-        act(self.tb3, "Floating tools (P)", "P", lambda: self.palette_bar.setVisible(not self.palette_bar.isVisible()))
-        act(self.tb3, "Help (F1)", "F1", self.show_help)
         self.overlay = Overlay(self.viewer)
         for key, step in ((".", 0.05), (",", -0.05)):
             a = QAction(self)
@@ -604,7 +642,7 @@ class MainWindow(QMainWindow):
             self.was_maximized = self.isMaximized()
             self.old_zoom = self.viewer.zoom
             self.dock_was_visible = self.dock.isVisible()
-        for w in (self.tb, self.tb2, self.tb3, self.statusBar()):
+        for w in (self.tb, self.tb2, self.aids, self.tools_bar, self.temp_bar, self.tb3, self.statusBar()):
             w.setVisible(not entering)
         self.dock.setVisible(False if entering else self.dock_was_visible)
         if entering:
@@ -722,6 +760,7 @@ class MainWindow(QMainWindow):
                  "fade_line": "Fade Line: vanishes after 3 seconds",
                  "fade_rect": "Fade Box: vanishes after 3 seconds",
                  "fade_ellipse": "Fade Circle: vanishes after 3 seconds",
+                 "fade_text": "Fade Text: click, type, and it vanishes after 5 seconds",
                  "copy_text": "Copy Text: drag over words, then paste anywhere",
                  "copy_image": "Copy Image: drag over an area, then paste anywhere",
                  "erase_word": "Erase Word: click one word to remove just its highlight/underline/strikeout"}
@@ -733,7 +772,7 @@ class MainWindow(QMainWindow):
             self.viewer.color = c
             if self.viewer.tool in self.colors:
                 self.colors[self.viewer.tool] = c
-            if self.viewer.tool in ("fade",) + FADE_SHAPE_TOOLS:
+            if self.viewer.tool in ("fade", "fade_text") + FADE_SHAPE_TOOLS:
                 self.viewer.fade_color = c
 
     def rgb(self):

@@ -41,6 +41,7 @@ HELP_ROWS = [
     ("Pages and recording", None, None),
     ("Whiteboard", "W", "Adds a blank page after the current one."),
     ("Delete whiteboard", "Ctrl+Delete", "Deletes the current page, only if you added it with W. Cannot be undone."),
+    ("Pages sidebar", "F4", "Shows or hides the page thumbnails on the left."),
     ("Presentation mode", "F11 / Esc", "Full screen with menus hidden."),
     ("Floating tools", "P", "Shows or hides a small tool strip on screen. It appears in your recording."),
     ("Start clock", "R", "Press when you start recording."),
@@ -497,6 +498,11 @@ class MainWindow(QMainWindow):
         act(tb, "Zoom +", "Ctrl+=", lambda: self.viewer.set_zoom(self.viewer.zoom * 1.2))
         act(tb, "100%", "Ctrl+0", lambda: self.viewer.set_zoom(1.0))
         act(tb, "Fit width", "Ctrl+9", self.viewer.fit_width)
+        pages_act = self.dock.toggleViewAction()   # stays in sync even if you close it with the X
+        pages_act.setText("Pages (F4)")
+        pages_act.setShortcut(QKeySequence("F4"))
+        tb.addAction(pages_act)
+        self.addAction(pages_act)
         tb.addSeparator()
         tb.addWidget(QLabel(" Page "))
         self.page_spin = QSpinBox()
@@ -594,8 +600,10 @@ class MainWindow(QMainWindow):
         if entering:
             self.was_maximized = self.isMaximized()
             self.old_zoom = self.viewer.zoom
-        for w in (self.tb, self.tb2, self.tb3, self.dock, self.statusBar()):
+            self.dock_was_visible = self.dock.isVisible()
+        for w in (self.tb, self.tb2, self.tb3, self.statusBar()):
             w.setVisible(not entering)
+        self.dock.setVisible(False if entering else self.dock_was_visible)
         if entering:
             self.showFullScreen()
             QTimer.singleShot(200, self.viewer.fit_width)

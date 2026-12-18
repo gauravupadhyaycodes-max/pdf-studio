@@ -354,6 +354,7 @@ def install(win):
         win.addAction(a)
 
     clock = QLabel()
+    clock.setFixedWidth(130)   # fixed width: a changing width re-lays out the window every second
     win.statusBar().addPermanentWidget(clock)
 
     def tick():

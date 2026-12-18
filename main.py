@@ -17,6 +17,7 @@ RECT_TOOLS = ("highlight", "underline", "strike", "rect", "text")
 
 SHAPE_TOOLS = ("line", "arrow", "ellipse")
 FADE_SHAPE_TOOLS = ("fade_line", "fade_rect", "fade_ellipse")
+COPY_TOOLS = ("copy_text", "copy_image")
 
 HELP_ROWS = [
     ("Drawing and marking", None, None),
@@ -25,6 +26,7 @@ HELP_ROWS = [
     ("Draw", "D", "Hold the mouse button and write freehand."),
     ("Fading pen", "F", "Draw to circle something. It vanishes after 3 seconds and is never saved."),
     ("Fade Line / Box / Circle", "Shift+G / Shift+B / Shift+O", "Drag to draw a shape that vanishes after 3 seconds and is never saved."),
+    ("Copy Text / Copy Image", "Y / Shift+Y", "Drag over words to copy the text, or over any area to copy a picture. Then paste into another app."),
     ("Line / Arrow / Circle", "G / A / O", "Drag from the start point to the end point. Arrows point at the end."),
     ("Box", "B", "Drag to draw a rectangle."),
     ("Text", "T", "Drag a box, then type."),
@@ -150,7 +152,7 @@ class PageWidget(QWidget):
         elif tool in ("note", "erase"):
             z = self.zoom
             self.viewer.annotRequested.emit(tool, self.index, (pos.x() / z, pos.y() / z))
-        elif tool in RECT_TOOLS + SHAPE_TOOLS + FADE_SHAPE_TOOLS:
+        elif tool in RECT_TOOLS + SHAPE_TOOLS + FADE_SHAPE_TOOLS + COPY_TOOLS:
             self.drag_start = pos
             self.drag_cur = pos
         elif tool in ("ink", "fade"):
@@ -202,7 +204,7 @@ class PageWidget(QWidget):
             self.update()
             if (b - a).manhattanLength() > 5:
                 self.viewer.annotRequested.emit(tool, self.index, (a.x() / z, a.y() / z, b.x() / z, b.y() / z))
-        elif self.drag_start is not None and tool in RECT_TOOLS:
+        elif self.drag_start is not None and tool in RECT_TOOLS + COPY_TOOLS:
             r = QRectF(self.drag_start, self.drag_cur).normalized()
             self.drag_start = self.drag_cur = None
             self.update()
@@ -438,7 +440,8 @@ class MainWindow(QMainWindow):
             "ink": (220, 0, 0), "rect": (220, 0, 0), "text": (0, 0, 0),
             "note": (255, 220, 0), "fade": (255, 80, 0), "line": (0, 70, 200),
             "arrow": (220, 0, 0), "ellipse": (220, 0, 0),
-            "fade_line": (255, 80, 0), "fade_rect": (255, 80, 0), "fade_ellipse": (255, 80, 0)}.items()}
+            "fade_line": (255, 80, 0), "fade_rect": (255, 80, 0), "fade_ellipse": (255, 80, 0),
+            "copy_text": (0, 120, 255), "copy_image": (0, 120, 255)}.items()}
         self.dirty = False
         self.undo_stack = []
         self.hits = []
@@ -528,11 +531,13 @@ class MainWindow(QMainWindow):
                  ("Box", "rect"), ("Text", "text"), ("Eraser", "erase"),
                  ("Laser", "laser"), ("Fading pen", "fade"),
                  ("Line", "line"), ("Arrow", "arrow"), ("Circle", "ellipse"),
-                 ("Fade Line", "fade_line"), ("Fade Box", "fade_rect"), ("Fade Circle", "fade_ellipse")]
+                 ("Fade Line", "fade_line"), ("Fade Box", "fade_rect"), ("Fade Circle", "fade_ellipse"),
+                 ("Copy Text", "copy_text"), ("Copy Image", "copy_image")]
         shortcuts = {"hand": "H", "highlight": "I", "underline": "U", "strike": "S",
                      "note": "N", "ink": "D", "rect": "B", "text": "T", "erase": "E",
                      "laser": "L", "fade": "F", "line": "G", "arrow": "A", "ellipse": "O",
-                     "fade_line": "Shift+G", "fade_rect": "Shift+B", "fade_ellipse": "Shift+O"}
+                     "fade_line": "Shift+G", "fade_rect": "Shift+B", "fade_ellipse": "Shift+O",
+                     "copy_text": "Y", "copy_image": "Shift+Y"}
         for label, key in tools:
             a = QAction(label, self)
             a.setCheckable(True)
@@ -705,7 +710,9 @@ class MainWindow(QMainWindow):
                  "line": "Line: drag", "arrow": "Arrow: drag towards the target", "ellipse": "Circle: drag",
                  "fade_line": "Fade Line: vanishes after 3 seconds",
                  "fade_rect": "Fade Box: vanishes after 3 seconds",
-                 "fade_ellipse": "Fade Circle: vanishes after 3 seconds"}
+                 "fade_ellipse": "Fade Circle: vanishes after 3 seconds",
+                 "copy_text": "Copy Text: drag over words, then paste anywhere",
+                 "copy_image": "Copy Image: drag over an area, then paste anywhere"}
         self.statusBar().showMessage(names.get(key, ""))
 
     def pick_color(self):
@@ -886,6 +893,33 @@ class MainWindow(QMainWindow):
                     return
                 annot = page.add_freetext_annot(fitz.Rect(*data), text, fontsize=12,
                                                 fontname="helv", text_color=self.rgb())
+            elif tool == "copy_text":
+                rect = fitz.Rect(*data)
+                words = [w for w in page.get_text("words")
+                         if rect.contains(fitz.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2))]
+                if not words:
+                    self.statusBar().showMessage("No text under that selection (drag over words).")
+                    return
+                words.sort(key=lambda w: (w[5], w[6], w[7]))  # block, line, word
+                lines, last = [], None
+                for w in words:
+                    key = (w[5], w[6])
+                    if key != last:
+                        lines.append([])
+                        last = key
+                    lines[-1].append(w[4])
+                QApplication.clipboard().setText("\n".join(" ".join(l) for l in lines))
+                self.statusBar().showMessage(f"Copied {len(words)} words. Paste with Ctrl+V in another app.")
+                return
+            elif tool == "copy_image":
+                rect = fitz.Rect(*data) & page.rect
+                if rect.is_empty:
+                    return
+                pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=rect, alpha=False)
+                img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+                QApplication.clipboard().setImage(img)
+                self.statusBar().showMessage("Copied image. Paste with Ctrl+V in another app.")
+                return
             elif tool == "erase":
                 pt = fitz.Point(*data)
                 target = None
